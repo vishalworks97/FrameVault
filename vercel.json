@@ -1,0 +1,9 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "buildCommand": "cd frontend && npm install && npm run build && node ../scripts/copy-assets.js",
+  "functions": {
+    "api/index.py": {
+      "includeFiles": "{backend/**,assets/**,frontend/dist/**}"
+    }
+  }
+}
