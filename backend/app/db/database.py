@@ -1,6 +1,7 @@
 import atexit
 from collections import deque
 from contextlib import contextmanager
+from functools import lru_cache
 import hashlib
 import logging
 import os
@@ -37,6 +38,13 @@ _EXPECTED_TABLES = frozenset({
     "watchlist",
     "reviews",
 })
+_REQUIRED_INDEXES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    ("idx_directors_name", "directors", ("FullName",)),
+    ("idx_movie_cast_actor", "movie_cast", ("ActorID", "MovieID")),
+    ("idx_movie_directors_director", "movie_directors", ("DirectorID", "MovieID")),
+    ("idx_movie_genres_genre", "movie_genres", ("GenreID", "MovieID")),
+)
+_REQUIRED_INDEX_NAMES = frozenset(name for name, _, _ in _REQUIRED_INDEXES)
 _MYSQL_DISCONNECT_CODES = frozenset({2006, 2013, 2014, 2055, 4031})
 _SESSION_TAINT_RE = re.compile(
     r"\b(GET_LOCK|RELEASE_ALL_LOCKS|LOCK\s+TABLES|CREATE\s+TEMPORARY\s+TABLE)\b|^\s*SET\b",
@@ -51,13 +59,27 @@ INTEGRITY_ERRORS = (sqlite3.IntegrityError, pymysql.err.IntegrityError)
 class CaseInsensitiveRow:
     """Row wrapper supporting both positional indexing (row[0]) and case-insensitive key lookup (row['MovieID'])."""
 
-    def __init__(self, columns: list[str], values: tuple[Any, ...]):
-        self._values = tuple(values)
-        self._by_lower = {col.lower(): val for col, val in zip(columns, values)}
+    __slots__ = ("_values", "_col_index", "_by_lower")
+
+    def __init__(
+        self,
+        columns: list[str],
+        values: tuple[Any, ...],
+        _col_index: Optional[dict[str, int]] = None,
+    ):
+        self._values = values if isinstance(values, tuple) else tuple(values)
+        self._col_index = _col_index
+        self._by_lower = (
+            None
+            if _col_index is not None
+            else {col.lower(): val for col, val in zip(columns, self._values)}
+        )
 
     def __getitem__(self, key: int | str) -> Any:
         if isinstance(key, int):
             return self._values[key]
+        if self._col_index is not None:
+            return self._values[self._col_index[key.lower()]]
         return self._by_lower[key.lower()]
 
 
@@ -66,6 +88,7 @@ class CursorAdapter:
         self._cur = raw_cursor
         self._dialect = dialect
         self._columns = [d[0] for d in (raw_cursor.description or [])]
+        self._col_index = {col.lower(): idx for idx, col in enumerate(self._columns)}
         self._closed = False
 
     @property
@@ -80,12 +103,18 @@ class CursorAdapter:
         row = self._cur.fetchone()
         if row is None:
             return None
-        return CaseInsensitiveRow(self._columns, tuple(row))
+        vals = row if isinstance(row, tuple) else tuple(row)
+        return CaseInsensitiveRow(self._columns, vals, self._col_index)
 
     def fetchall(self) -> list[CaseInsensitiveRow]:
         try:
             rows = self._cur.fetchall()
-            return [CaseInsensitiveRow(self._columns, tuple(r)) for r in rows]
+            cols = self._columns
+            col_index = self._col_index
+            return [
+                CaseInsensitiveRow(cols, r if isinstance(r, tuple) else tuple(r), col_index)
+                for r in rows
+            ]
         finally:
             self.close()
 
@@ -101,18 +130,18 @@ class CursorAdapter:
                 pass
 
 
-def _translate_placeholders(sql: str, dialect: str) -> str:
-    if dialect != "mysql":
-        return sql
+@lru_cache(maxsize=256)
+def _translate_mysql_placeholders(sql: str) -> str:
     # Translate ? placeholders to %s outside single-quoted string literals,
     # and escape literal % characters as %% so PyMySQL formatting works safely.
     out: list[str] = []
     in_quote = False
     i = 0
-    while i < len(sql):
+    length = len(sql)
+    while i < length:
         ch = sql[i]
         if ch == "'":
-            if in_quote and i + 1 < len(sql) and sql[i + 1] == "'":
+            if in_quote and i + 1 < length and sql[i + 1] == "'":
                 out.append("''")
                 i += 2
                 continue
@@ -126,6 +155,12 @@ def _translate_placeholders(sql: str, dialect: str) -> str:
             out.append(ch)
         i += 1
     return "".join(out)
+
+
+def _translate_placeholders(sql: str, dialect: str) -> str:
+    if dialect != "mysql" or ("?" not in sql and "%" not in sql):
+        return sql
+    return _translate_mysql_placeholders(sql)
 
 
 class DatabaseConnection:
@@ -662,19 +697,63 @@ def _init_lock_name(target_key: str) -> str:
     return f"fv_init_{digest}"
 
 
+def _fetch_existing_indexes(conn: DatabaseConnection) -> set[str]:
+    if conn.dialect == "mysql":
+        rows = conn.execute(
+            "SELECT DISTINCT INDEX_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE()"
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='index' AND name NOT LIKE 'sqlite_%'"
+        ).fetchall()
+    return {str(r[0]).lower() for r in rows if r[0]}
+
+
+def _ensure_indexes(conn: DatabaseConnection) -> None:
+    """Safely add required query indexes on existing databases without altering table data."""
+    existing = _fetch_existing_indexes(conn)
+    created = False
+    for idx_name, table_name, cols in _REQUIRED_INDEXES:
+        if idx_name.lower() in existing:
+            continue
+        cols_sql = ", ".join(cols)
+        sql = (
+            f"CREATE INDEX {idx_name} ON {table_name} ({cols_sql})"
+            if conn.dialect == "mysql"
+            else f"CREATE INDEX IF NOT EXISTS {idx_name} ON {table_name} ({cols_sql})"
+        )
+        try:
+            conn.execute(sql).close()
+            created = True
+        except pymysql.err.OperationalError as exc:
+            # Error 1061: Duplicate key name (safe if another instance created it concurrently).
+            if conn.dialect == "mysql" and exc.args and exc.args[0] == 1061:
+                continue
+            raise
+    if created:
+        conn.commit()
+
+
 def _is_db_initialized(conn: DatabaseConnection) -> bool:
-    """Return True if all expected schema tables exist and movies already has seed data."""
+    """Return True if all expected tables/required indexes exist and movies already has seed data."""
     try:
         if conn.dialect == "mysql":
-            rows = conn.execute(
+            table_rows = conn.execute(
                 "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()"
             ).fetchall()
+            existing_tables = {str(r[0]).lower() for r in table_rows}
+            if not _EXPECTED_TABLES.issubset(existing_tables):
+                return False
+            existing_indexes = _fetch_existing_indexes(conn)
         else:
-            rows = conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+            meta_rows = conn.execute(
+                "SELECT type, name FROM sqlite_master WHERE type IN ('table', 'index') AND name NOT LIKE 'sqlite_%'"
             ).fetchall()
-        existing_tables = {str(r[0]).lower() for r in rows}
-        if not _EXPECTED_TABLES.issubset(existing_tables):
+            existing_tables = {str(r[1]).lower() for r in meta_rows if r[0] == "table"}
+            if not _EXPECTED_TABLES.issubset(existing_tables):
+                return False
+            existing_indexes = {str(r[1]).lower() for r in meta_rows if r[0] == "index"}
+        if not _REQUIRED_INDEX_NAMES.issubset(existing_indexes):
             return False
         cur = conn.execute("SELECT 1 FROM movies LIMIT 1")
         try:
@@ -727,6 +806,7 @@ def ensure_initialized(conn: DatabaseConnection) -> None:
             try:
                 if not _is_db_initialized(conn):
                     init_schema(conn)
+                    _ensure_indexes(conn)
                     from app.db.seed import seed_database
                     seed_database(conn)
                     conn.commit()
@@ -765,6 +845,7 @@ def ensure_initialized(conn: DatabaseConnection) -> None:
                 except sqlite3.OperationalError:
                     pass
                 init_schema(conn)
+                _ensure_indexes(conn)
                 from app.db.seed import seed_database
                 seed_database(conn)
             except Exception:
@@ -813,9 +894,14 @@ def build_schema_ddl(dialect: str) -> str:
         pragma_line = ""
         movies_idx = ",\n            INDEX idx_movies_title (Title),\n            INDEX idx_movies_year (ReleaseYear)"
         actors_idx = ",\n            INDEX idx_actors_name (FullName)"
+        directors_idx = ",\n            INDEX idx_directors_name (FullName)"
+        username_unique = ""
         users_idx = ",\n            UNIQUE KEY uq_users_username_nocase (Username)"
+        cast_idx = ",\n            INDEX idx_movie_cast_actor (ActorID, MovieID)"
+        movie_directors_idx = ",\n            INDEX idx_movie_directors_director (DirectorID, MovieID)"
+        movie_genres_idx = ",\n            INDEX idx_movie_genres_genre (GenreID, MovieID)"
         watchlist_idx = ",\n            INDEX idx_watchlist_user (UserID)"
-        reviews_idx = ",\n            INDEX idx_reviews_movie (MovieID)"
+        reviews_idx = ",\n            INDEX idx_reviews_movie (MovieID, ReviewDate, ReviewID)"
         post_indexes = ""
     else:
         pk_type = "INTEGER PRIMARY KEY AUTOINCREMENT"
@@ -833,14 +919,23 @@ def build_schema_ddl(dialect: str) -> str:
         pragma_line = "PRAGMA foreign_keys = ON;"
         movies_idx = ""
         actors_idx = ""
+        directors_idx = ""
+        username_unique = " UNIQUE"
         users_idx = ""
+        cast_idx = ""
+        movie_directors_idx = ""
+        movie_genres_idx = ""
         watchlist_idx = ""
         reviews_idx = ""
         post_indexes = """
         CREATE INDEX IF NOT EXISTS idx_movies_title ON movies(Title);
         CREATE INDEX IF NOT EXISTS idx_movies_year ON movies(ReleaseYear);
         CREATE INDEX IF NOT EXISTS idx_actors_name ON actors(FullName);
-        CREATE INDEX IF NOT EXISTS idx_reviews_movie ON reviews(MovieID);
+        CREATE INDEX IF NOT EXISTS idx_directors_name ON directors(FullName);
+        CREATE INDEX IF NOT EXISTS idx_movie_cast_actor ON movie_cast(ActorID, MovieID);
+        CREATE INDEX IF NOT EXISTS idx_movie_directors_director ON movie_directors(DirectorID, MovieID);
+        CREATE INDEX IF NOT EXISTS idx_movie_genres_genre ON movie_genres(GenreID, MovieID);
+        CREATE INDEX IF NOT EXISTS idx_reviews_movie ON reviews(MovieID, ReviewDate, ReviewID);
         CREATE INDEX IF NOT EXISTS idx_watchlist_user ON watchlist(UserID);
         CREATE UNIQUE INDEX IF NOT EXISTS uq_users_username_nocase ON users(LOWER(Username));
         """
@@ -868,7 +963,7 @@ def build_schema_ddl(dialect: str) -> str:
         CREATE TABLE IF NOT EXISTS directors (
             DirectorID {pk_type},
             FullName   {name_type} NOT NULL,
-            BirthDate  {date_type}
+            BirthDate  {date_type}{directors_idx}
         ){table_suffix};
 
         CREATE TABLE IF NOT EXISTS genres (
@@ -878,7 +973,7 @@ def build_schema_ddl(dialect: str) -> str:
 
         CREATE TABLE IF NOT EXISTS users (
             UserID   {pk_type},
-            Username {username_type} NOT NULL UNIQUE,
+            Username {username_type} NOT NULL{username_unique},
             Password {password_type} NOT NULL,
             JoinDate {date_type} NOT NULL{users_idx}
         ){table_suffix};
@@ -889,7 +984,7 @@ def build_schema_ddl(dialect: str) -> str:
             ActorID {fk_int} NOT NULL,
             UNIQUE (MovieID, ActorID),
             FOREIGN KEY (MovieID) REFERENCES movies(MovieID) ON DELETE CASCADE ON UPDATE CASCADE,
-            FOREIGN KEY (ActorID) REFERENCES actors(ActorID) ON DELETE CASCADE ON UPDATE CASCADE
+            FOREIGN KEY (ActorID) REFERENCES actors(ActorID) ON DELETE CASCADE ON UPDATE CASCADE{cast_idx}
         ){table_suffix};
 
         CREATE TABLE IF NOT EXISTS movie_directors (
@@ -898,7 +993,7 @@ def build_schema_ddl(dialect: str) -> str:
             DirectorID      {fk_int} NOT NULL,
             UNIQUE (MovieID, DirectorID),
             FOREIGN KEY (MovieID) REFERENCES movies(MovieID) ON DELETE CASCADE ON UPDATE CASCADE,
-            FOREIGN KEY (DirectorID) REFERENCES directors(DirectorID) ON DELETE CASCADE ON UPDATE CASCADE
+            FOREIGN KEY (DirectorID) REFERENCES directors(DirectorID) ON DELETE CASCADE ON UPDATE CASCADE{movie_directors_idx}
         ){table_suffix};
 
         CREATE TABLE IF NOT EXISTS movie_genres (
@@ -907,7 +1002,7 @@ def build_schema_ddl(dialect: str) -> str:
             GenreID      {fk_int} NOT NULL,
             UNIQUE (MovieID, GenreID),
             FOREIGN KEY (MovieID) REFERENCES movies(MovieID) ON DELETE CASCADE ON UPDATE CASCADE,
-            FOREIGN KEY (GenreID) REFERENCES genres(GenreID) ON DELETE CASCADE ON UPDATE CASCADE
+            FOREIGN KEY (GenreID) REFERENCES genres(GenreID) ON DELETE CASCADE ON UPDATE CASCADE{movie_genres_idx}
         ){table_suffix};
 
         CREATE TABLE IF NOT EXISTS watchlist (
