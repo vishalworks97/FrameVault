@@ -1,5 +1,7 @@
 from contextlib import contextmanager
+import hashlib
 import logging
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -18,6 +20,7 @@ DB_PATH = Path(app_config.DEFAULT_DB_PATH)
 _INIT_LOCK = threading.Lock()
 _INITIALIZED_DBS: set[str] = set()
 _VALID_DB_NAME_RE = re.compile(r"^[A-Za-z0-9_]{1,64}$")
+_INIT_LOCK_TIMEOUT = int(os.getenv("FRAMEVAULT_INIT_LOCK_TIMEOUT", "30") or "30")
 
 INTEGRITY_ERRORS = (sqlite3.IntegrityError, pymysql.err.IntegrityError)
 
@@ -276,6 +279,12 @@ def create_connection(db_path: Path | None = None) -> DatabaseConnection:
     return DatabaseConnection(raw, "sqlite", str(target.resolve()))
 
 
+def _init_lock_name(target_key: str) -> str:
+    """Return a deterministic, MySQL-safe (<= 64 chars) initialization lock name per database."""
+    digest = hashlib.sha256(target_key.encode("utf-8")).hexdigest()[:32]
+    return f"fv_init_{digest}"
+
+
 def ensure_initialized(conn: DatabaseConnection) -> None:
     if conn.target_key in _INITIALIZED_DBS:
         return
@@ -283,23 +292,51 @@ def ensure_initialized(conn: DatabaseConnection) -> None:
         if conn.target_key in _INITIALIZED_DBS:
             return
         if conn.dialect == "mysql":
-            # Prevent concurrent serverless cold-start instances from racing on schema/seed
-            conn.execute("SELECT GET_LOCK('framevault_init', 30)")
+            # Prevent concurrent serverless cold-start instances from racing on schema/seed.
+            lock_name = _init_lock_name(conn.target_key)
+            lock_row = conn.execute(
+                "SELECT GET_LOCK(?, ?)", (lock_name, _INIT_LOCK_TIMEOUT)
+            ).fetchone()
+            lock_val = lock_row[0] if lock_row is not None else None
+            if lock_val != 1:
+                raise RuntimeError(
+                    f"Failed to acquire MySQL initialization lock '{lock_name}' "
+                    f"(result={lock_val!r}, timeout={_INIT_LOCK_TIMEOUT}s)"
+                )
             try:
                 init_schema(conn)
                 from app.db.seed import seed_database
                 seed_database(conn)
                 conn.commit()
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception as rb_exc:
+                    logger.warning("Rollback after failed initialization raised: %s", rb_exc)
+                raise
             finally:
                 try:
-                    conn.execute("SELECT RELEASE_LOCK('framevault_init')")
-                    conn.commit()
-                except Exception:
-                    pass
+                    rel_row = conn.execute("SELECT RELEASE_LOCK(?)", (lock_name,)).fetchone()
+                    rel_val = rel_row[0] if rel_row is not None else None
+                    if rel_val != 1:
+                        logger.warning(
+                            "Unexpected RELEASE_LOCK result for '%s': %r", lock_name, rel_val
+                        )
+                except Exception as rel_exc:
+                    logger.warning(
+                        "Failed to release MySQL initialization lock '%s': %s", lock_name, rel_exc
+                    )
         else:
-            init_schema(conn)
-            from app.db.seed import seed_database
-            seed_database(conn)
+            try:
+                init_schema(conn)
+                from app.db.seed import seed_database
+                seed_database(conn)
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception as rb_exc:
+                    logger.warning("Rollback after failed SQLite initialization raised: %s", rb_exc)
+                raise
         _INITIALIZED_DBS.add(conn.target_key)
 
 
