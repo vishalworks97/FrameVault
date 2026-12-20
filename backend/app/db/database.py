@@ -22,6 +22,8 @@ from app.core import config as app_config
 logger = logging.getLogger("framevault.db")
 
 DB_PATH = Path(app_config.DEFAULT_DB_PATH)
+_DB_PATH_STR = str(DB_PATH)
+_DB_PATH_KEY = str(DB_PATH.resolve())
 _INIT_LOCK = threading.Lock()
 _INITIALIZED_DBS: set[str] = set()
 _VALID_DB_NAME_RE = re.compile(r"^[A-Za-z0-9_]{1,64}$")
@@ -671,10 +673,12 @@ def get_db_path() -> Path:
 
 
 def set_db_path(path: Path) -> None:
-    global DB_PATH
+    global DB_PATH, _DB_PATH_STR, _DB_PATH_KEY
     DB_PATH = Path(path)
+    _DB_PATH_STR = str(DB_PATH)
+    _DB_PATH_KEY = str(DB_PATH.resolve())
     with _INIT_LOCK:
-        _INITIALIZED_DBS.discard(str(DB_PATH.resolve()))
+        _INITIALIZED_DBS.discard(_DB_PATH_KEY)
 
 
 def create_connection(db_path: Path | None = None) -> DatabaseConnection:
@@ -682,13 +686,21 @@ def create_connection(db_path: Path | None = None) -> DatabaseConnection:
         mysql_params = _parse_mysql_connection_params()
         if mysql_params is not None:
             return _connect_mysql(mysql_params)
+        target_str = _DB_PATH_STR
+        target_key = _DB_PATH_KEY
+        target_parent = DB_PATH.parent
+    else:
+        target = Path(db_path)
+        target_str = str(target)
+        target_key = str(target.resolve())
+        target_parent = target.parent
 
-    target = Path(db_path or DB_PATH)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    raw = sqlite3.connect(str(target), timeout=15.0, check_same_thread=False)
+    if target_key not in _INITIALIZED_DBS and not target_parent.exists():
+        target_parent.mkdir(parents=True, exist_ok=True)
+    # timeout=15.0 configures SQLite's busy_timeout to 15000 ms in C without an extra PRAGMA query.
+    raw = sqlite3.connect(target_str, timeout=15.0, check_same_thread=False)
     raw.execute("PRAGMA foreign_keys = ON;")
-    raw.execute("PRAGMA busy_timeout = 15000;")
-    return DatabaseConnection(raw, "sqlite", str(target.resolve()))
+    return DatabaseConnection(raw, "sqlite", target_key)
 
 
 def _init_lock_name(target_key: str) -> str:
