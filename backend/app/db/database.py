@@ -25,6 +25,18 @@ _INIT_LOCK = threading.Lock()
 _INITIALIZED_DBS: set[str] = set()
 _VALID_DB_NAME_RE = re.compile(r"^[A-Za-z0-9_]{1,64}$")
 _INIT_LOCK_TIMEOUT = int(os.getenv("FRAMEVAULT_INIT_LOCK_TIMEOUT", "30") or "30")
+_EXPECTED_TABLES = frozenset({
+    "movies",
+    "actors",
+    "directors",
+    "genres",
+    "users",
+    "movie_cast",
+    "movie_directors",
+    "movie_genres",
+    "watchlist",
+    "reviews",
+})
 _MYSQL_DISCONNECT_CODES = frozenset({2006, 2013, 2014, 2055, 4031})
 _SESSION_TAINT_RE = re.compile(
     r"\b(GET_LOCK|RELEASE_ALL_LOCKS|LOCK\s+TABLES|CREATE\s+TEMPORARY\s+TABLE)\b|^\s*SET\b",
@@ -194,6 +206,47 @@ class DatabaseConnection:
         else:
             sql = f"INSERT INTO {table} ({cols_sql}) VALUES ({placeholders}) ON CONFLICT DO NOTHING"
         return self.execute(sql, params)
+
+    def executemany(self, sql: str, params_seq: Iterable[Iterable[Any]]) -> int:
+        params_list = [tuple(p) for p in params_seq]
+        if not params_list:
+            return 0
+        translated = _translate_placeholders(sql, self.dialect)
+        if self._pool is not None and not self._in_init_lock and _SESSION_TAINT_RE.search(sql):
+            self._pool_discard = True
+        cur = self.raw_conn.cursor()
+        try:
+            cur.executemany(translated, params_list)
+            self._tx_active = True
+            return int(getattr(cur, "rowcount", 0))
+        except Exception as exc:
+            self._check_disconnect_error(exc)
+            raise
+        finally:
+            close_fn = getattr(cur, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+
+    def insert_ignore_many(
+        self,
+        table: str,
+        columns: tuple[str, ...] | list[str],
+        params_seq: Iterable[Iterable[Any]],
+    ) -> int:
+        cols_sql = ", ".join(columns)
+        placeholders = ", ".join("?" for _ in columns)
+        if self.dialect == "mysql":
+            col0 = columns[0]
+            sql = (
+                f"INSERT INTO {table} ({cols_sql}) VALUES ({placeholders}) "
+                f"ON DUPLICATE KEY UPDATE {col0} = {col0}"
+            )
+        else:
+            sql = f"INSERT INTO {table} ({cols_sql}) VALUES ({placeholders}) ON CONFLICT DO NOTHING"
+        return self.executemany(sql, params_seq)
 
     def executescript(self, script: str) -> None:
         if self.dialect == "sqlite":
@@ -609,11 +662,40 @@ def _init_lock_name(target_key: str) -> str:
     return f"fv_init_{digest}"
 
 
+def _is_db_initialized(conn: DatabaseConnection) -> bool:
+    """Return True if all expected schema tables exist and movies already has seed data."""
+    try:
+        if conn.dialect == "mysql":
+            rows = conn.execute(
+                "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()"
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+            ).fetchall()
+        existing_tables = {str(r[0]).lower() for r in rows}
+        if not _EXPECTED_TABLES.issubset(existing_tables):
+            return False
+        cur = conn.execute("SELECT 1 FROM movies LIMIT 1")
+        try:
+            return cur.fetchone() is not None
+        finally:
+            cur.close()
+    except (sqlite3.OperationalError, pymysql.err.OperationalError, pymysql.err.ProgrammingError) as exc:
+        if conn._broken:
+            raise
+        logger.debug("Fast-path initialization check fell back to full init: %s", exc)
+        return False
+
+
 def ensure_initialized(conn: DatabaseConnection) -> None:
     if conn.target_key in _INITIALIZED_DBS:
         return
     with _INIT_LOCK:
         if conn.target_key in _INITIALIZED_DBS:
+            return
+        if _is_db_initialized(conn):
+            _INITIALIZED_DBS.add(conn.target_key)
             return
         if conn.dialect == "mysql":
             # Prevent concurrent serverless cold-start instances from racing on schema/seed.
@@ -643,10 +725,11 @@ def ensure_initialized(conn: DatabaseConnection) -> None:
                 )
             lock_acquired = True
             try:
-                init_schema(conn)
-                from app.db.seed import seed_database
-                seed_database(conn)
-                conn.commit()
+                if not _is_db_initialized(conn):
+                    init_schema(conn)
+                    from app.db.seed import seed_database
+                    seed_database(conn)
+                    conn.commit()
             except Exception:
                 try:
                     conn.rollback()

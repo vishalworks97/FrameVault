@@ -302,64 +302,88 @@ def seed_database(conn) -> None:
         if genre_cnt > 0:
             for row in conn.execute("SELECT GenreID, GenreName FROM genres").fetchall():
                 genre_ids[row["GenreName"]] = int(row["GenreID"])
-        for g_name in GENRES:
-            if g_name not in genre_ids:
-                genre_ids[g_name] = conn.insert_returning_id(
-                    "INSERT INTO genres (GenreName) VALUES (?)",
-                    (g_name,),
-                    "GenreID",
-                )
+        missing_genres = [(g_name,) for g_name in GENRES if g_name not in genre_ids]
+        if missing_genres:
+            conn.executemany("INSERT INTO genres (GenreName) VALUES (?)", missing_genres)
+            for row in conn.execute("SELECT GenreID, GenreName FROM genres").fetchall():
+                genre_ids[row["GenreName"]] = int(row["GenreID"])
 
         # 2. Directors
         director_ids: dict[str, int] = {}
         if director_cnt > 0:
             for row in conn.execute("SELECT DirectorID, FullName FROM directors").fetchall():
                 director_ids[row["FullName"]] = int(row["DirectorID"])
-        for d_name, d_dob in DIRECTORS:
-            if d_name not in director_ids:
-                director_ids[d_name] = conn.insert_returning_id(
-                    "INSERT INTO directors (FullName, BirthDate) VALUES (?, ?)",
-                    (d_name, d_dob),
-                    "DirectorID",
-                )
+        missing_directors = [
+            (d_name, d_dob) for d_name, d_dob in DIRECTORS if d_name not in director_ids
+        ]
+        if missing_directors:
+            conn.executemany(
+                "INSERT INTO directors (FullName, BirthDate) VALUES (?, ?)",
+                missing_directors,
+            )
+            for row in conn.execute("SELECT DirectorID, FullName FROM directors").fetchall():
+                director_ids[row["FullName"]] = int(row["DirectorID"])
 
-        # 3. Actors
+        # 3. Actors (mapped via unique PhotoURL rather than assuming consecutive IDs)
+        actor_key_by_photo = {
+            f"/assets/actors/{photo_file}": key
+            for key, (_, _, photo_file) in ACTORS.items()
+        }
         actor_ids: dict[str, int] = {}
-        existing_actors_by_photo: dict[str, int] = {}
         if actor_cnt > 0:
             for row in conn.execute("SELECT ActorID, PhotoURL FROM actors").fetchall():
-                if row["PhotoURL"]:
-                    existing_actors_by_photo[row["PhotoURL"]] = int(row["ActorID"])
-        for key, (a_name, a_dob, photo_file) in ACTORS.items():
-            photo_url = f"/assets/actors/{photo_file}"
-            if photo_url in existing_actors_by_photo:
-                actor_ids[key] = existing_actors_by_photo[photo_url]
-            else:
-                actor_ids[key] = conn.insert_returning_id(
-                    "INSERT INTO actors (FullName, BirthDate, PhotoURL) VALUES (?, ?, ?)",
-                    (a_name, a_dob, photo_url),
-                    "ActorID",
-                )
-
-        # 4. Movies + Junction Links
-        movie_ids: dict[str, int] = {}
-        for title, year, runtime, content_rating, poster_file, desc, g_list, d_list, a_keys in MOVIES:
-            m_id = conn.insert_returning_id(
-                """
-                INSERT INTO movies (Title, ReleaseYear, Runtime, Description, PosterURL, ContentRating)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (title, year, runtime, desc, f"/assets/posters/{poster_file}", content_rating),
-                "MovieID",
+                key = actor_key_by_photo.get(row["PhotoURL"])
+                if key is not None:
+                    actor_ids[key] = int(row["ActorID"])
+        missing_actors = [
+            (a_name, a_dob, f"/assets/actors/{photo_file}")
+            for key, (a_name, a_dob, photo_file) in ACTORS.items()
+            if key not in actor_ids
+        ]
+        if missing_actors:
+            conn.executemany(
+                "INSERT INTO actors (FullName, BirthDate, PhotoURL) VALUES (?, ?, ?)",
+                missing_actors,
             )
-            movie_ids[poster_file] = m_id
+            for row in conn.execute("SELECT ActorID, PhotoURL FROM actors").fetchall():
+                key = actor_key_by_photo.get(row["PhotoURL"])
+                if key is not None:
+                    actor_ids[key] = int(row["ActorID"])
 
+        # 4. Movies + Batched Junction Links (mapped via unique PosterURL)
+        poster_by_url = {f"/assets/posters/{m[4]}": m[4] for m in MOVIES}
+        movie_rows = [
+            (title, year, runtime, desc, f"/assets/posters/{poster_file}", content_rating)
+            for title, year, runtime, content_rating, poster_file, desc, _, _, _ in MOVIES
+        ]
+        conn.executemany(
+            """
+            INSERT INTO movies (Title, ReleaseYear, Runtime, Description, PosterURL, ContentRating)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            movie_rows,
+        )
+        movie_ids: dict[str, int] = {}
+        for row in conn.execute("SELECT MovieID, PosterURL FROM movies").fetchall():
+            poster_file = poster_by_url.get(row["PosterURL"])
+            if poster_file is not None:
+                movie_ids[poster_file] = int(row["MovieID"])
+
+        movie_genre_rows: list[tuple[int, int]] = []
+        movie_director_rows: list[tuple[int, int]] = []
+        movie_cast_rows: list[tuple[int, int]] = []
+        for _, _, _, _, poster_file, _, g_list, d_list, a_keys in MOVIES:
+            m_id = movie_ids[poster_file]
             for g_name in g_list:
-                conn.insert_ignore("movie_genres", ("MovieID", "GenreID"), (m_id, genre_ids[g_name]))
+                movie_genre_rows.append((m_id, genre_ids[g_name]))
             for d_name in d_list:
-                conn.insert_ignore("movie_directors", ("MovieID", "DirectorID"), (m_id, director_ids[d_name]))
+                movie_director_rows.append((m_id, director_ids[d_name]))
             for a_key in a_keys:
-                conn.insert_ignore("movie_cast", ("MovieID", "ActorID"), (m_id, actor_ids[a_key]))
+                movie_cast_rows.append((m_id, actor_ids[a_key]))
+
+        conn.insert_ignore_many("movie_genres", ("MovieID", "GenreID"), movie_genre_rows)
+        conn.insert_ignore_many("movie_directors", ("MovieID", "DirectorID"), movie_director_rows)
+        conn.insert_ignore_many("movie_cast", ("MovieID", "ActorID"), movie_cast_rows)
 
         # 5. Demo Users (only hash passwords for accounts that need insertion)
         demo_users = [
@@ -370,13 +394,22 @@ def seed_database(conn) -> None:
         if user_cnt > 0:
             for row in conn.execute("SELECT UserID, Username FROM users").fetchall():
                 user_ids[row["Username"].lower()] = int(row["UserID"])
-        for uname, raw_pw, jdate in demo_users:
-            if uname.lower() not in user_ids:
-                user_ids[uname.lower()] = conn.insert_returning_id(
-                    "INSERT INTO users (Username, Password, JoinDate) VALUES (?, ?, ?)",
-                    (uname, hash_password(raw_pw), jdate),
-                    "UserID",
-                )
+        missing_users = [
+            (uname, hash_password(raw_pw), jdate)
+            for uname, raw_pw, jdate in demo_users
+            if uname.lower() not in user_ids
+        ]
+        if missing_users:
+            conn.executemany(
+                "INSERT INTO users (Username, Password, JoinDate) VALUES (?, ?, ?)",
+                missing_users,
+            )
+            placeholders = ", ".join("?" for _ in demo_users)
+            for row in conn.execute(
+                f"SELECT UserID, Username FROM users WHERE Username IN ({placeholders})",
+                [u[0] for u in demo_users],
+            ).fetchall():
+                user_ids[row["Username"].lower()] = int(row["UserID"])
 
         # 6. Initial Reviews across flagship films
         sample_reviews = [
@@ -396,16 +429,22 @@ def seed_database(conn) -> None:
             ("cinephile", "shutter.jpg", 8.7, "Claustrophobic atmosphere with a devastating final twist.", "2026-12-03"),
             ("noir_critic", "fightclub.jpg", 8.9, "Piercing late-90s satire with razor-sharp editing.", "2026-12-03"),
         ]
-        for uname, poster, rating, text, rdate in sample_reviews:
-            conn.insert_ignore(
-                "reviews",
-                ("UserID", "MovieID", "Rating", "ReviewText", "ReviewDate"),
-                (user_ids[uname.lower()], movie_ids[poster], rating, text, rdate),
-            )
+        review_rows = [
+            (user_ids[uname.lower()], movie_ids[poster], rating, text, rdate)
+            for uname, poster, rating, text, rdate in sample_reviews
+        ]
+        conn.insert_ignore_many(
+            "reviews",
+            ("UserID", "MovieID", "Rating", "ReviewText", "ReviewDate"),
+            review_rows,
+        )
 
         # 7. Initial Watchlist for demo user
-        for poster in ["br2049.jpg", "seven.jpg", "parasite.jpg", "dune2.jpg"]:
-            conn.insert_ignore("watchlist", ("UserID", "MovieID"), (user_ids["noir_critic"], movie_ids[poster]))
+        watchlist_rows = [
+            (user_ids["noir_critic"], movie_ids[poster])
+            for poster in ["br2049.jpg", "seven.jpg", "parasite.jpg", "dune2.jpg"]
+        ]
+        conn.insert_ignore_many("watchlist", ("UserID", "MovieID"), watchlist_rows)
 
         conn.commit()
     except Exception:
