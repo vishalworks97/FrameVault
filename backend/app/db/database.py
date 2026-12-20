@@ -1,3 +1,5 @@
+import atexit
+from collections import deque
 from contextlib import contextmanager
 import hashlib
 import logging
@@ -7,8 +9,10 @@ import re
 import sqlite3
 import ssl
 import threading
+import time
 from typing import Any, Iterable, Optional
 from urllib.parse import parse_qs, unquote, urlparse
+import weakref
 
 import pymysql
 
@@ -21,6 +25,13 @@ _INIT_LOCK = threading.Lock()
 _INITIALIZED_DBS: set[str] = set()
 _VALID_DB_NAME_RE = re.compile(r"^[A-Za-z0-9_]{1,64}$")
 _INIT_LOCK_TIMEOUT = int(os.getenv("FRAMEVAULT_INIT_LOCK_TIMEOUT", "30") or "30")
+_MYSQL_DISCONNECT_CODES = frozenset({2006, 2013, 2014, 2055, 4031})
+_SESSION_TAINT_RE = re.compile(
+    r"\b(GET_LOCK|RELEASE_ALL_LOCKS|LOCK\s+TABLES|CREATE\s+TEMPORARY\s+TABLE)\b|^\s*SET\b",
+    re.IGNORECASE,
+)
+_POOLS_LOCK = threading.Lock()
+_MYSQL_POOLS: dict[str, "_MySQLConnectionPool"] = {}
 
 INTEGRITY_ERRORS = (sqlite3.IntegrityError, pymysql.err.IntegrityError)
 
@@ -43,6 +54,7 @@ class CursorAdapter:
         self._cur = raw_cursor
         self._dialect = dialect
         self._columns = [d[0] for d in (raw_cursor.description or [])]
+        self._closed = False
 
     @property
     def lastrowid(self) -> Optional[int]:
@@ -59,8 +71,22 @@ class CursorAdapter:
         return CaseInsensitiveRow(self._columns, tuple(row))
 
     def fetchall(self) -> list[CaseInsensitiveRow]:
-        rows = self._cur.fetchall()
-        return [CaseInsensitiveRow(self._columns, tuple(r)) for r in rows]
+        try:
+            rows = self._cur.fetchall()
+            return [CaseInsensitiveRow(self._columns, tuple(r)) for r in rows]
+        finally:
+            self.close()
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        close_fn = getattr(self._cur, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
 
 
 def _translate_placeholders(sql: str, dialect: str) -> str:
@@ -93,20 +119,62 @@ def _translate_placeholders(sql: str, dialect: str) -> str:
 class DatabaseConnection:
     """Unified connection facade supporting MySQL (Cloud/Local via PyMySQL) and SQLite fallback."""
 
-    def __init__(self, raw_conn: Any, dialect: str, target_key: str):
+    def __init__(
+        self,
+        raw_conn: Any,
+        dialect: str,
+        target_key: str,
+        *,
+        pool: Optional["_MySQLConnectionPool"] = None,
+        created_at: float = 0.0,
+    ):
         self.raw_conn = raw_conn
         self.dialect = dialect
         self.target_key = target_key
+        self._pool = pool
+        self._created_at = created_at or time.monotonic()
+        self._closed = False
+        self._tx_active = False
+        self._broken = False
+        self._pool_discard = False
+        self._in_init_lock = False
+        self._open_cursors: weakref.WeakSet[CursorAdapter] = weakref.WeakSet()
+
+    def _check_disconnect_error(self, exc: Exception) -> None:
+        if self.dialect == "mysql" and isinstance(
+            exc, (pymysql.err.OperationalError, pymysql.err.InterfaceError)
+        ):
+            code = exc.args[0] if exc.args else None
+            if code in _MYSQL_DISCONNECT_CODES or not getattr(self.raw_conn, "open", True):
+                self._broken = True
 
     def execute(self, sql: str, params: Iterable[Any] = ()) -> CursorAdapter:
         translated = _translate_placeholders(sql, self.dialect)
+        if self._pool is not None and not self._in_init_lock and _SESSION_TAINT_RE.search(sql):
+            self._pool_discard = True
         cur = self.raw_conn.cursor()
-        cur.execute(translated, tuple(params))
-        return CursorAdapter(cur, self.dialect)
+        try:
+            cur.execute(translated, tuple(params))
+        except Exception as exc:
+            self._check_disconnect_error(exc)
+            close_fn = getattr(cur, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+            raise
+        self._tx_active = True
+        adapter = CursorAdapter(cur, self.dialect)
+        self._open_cursors.add(adapter)
+        return adapter
 
     def insert_returning_id(self, sql: str, params: Iterable[Any], id_col: str) -> int:
         cur = self.execute(sql, params)
-        return int(cur.lastrowid)
+        try:
+            return int(cur.lastrowid)
+        finally:
+            cur.close()
 
     def insert_ignore(
         self,
@@ -130,20 +198,57 @@ class DatabaseConnection:
     def executescript(self, script: str) -> None:
         if self.dialect == "sqlite":
             self.raw_conn.executescript(script)
+            self._tx_active = False
             return
         cur = self.raw_conn.cursor()
-        for stmt in script.split(";"):
-            clean = stmt.strip()
-            if clean:
-                cur.execute(clean)
+        try:
+            for stmt in script.split(";"):
+                clean = stmt.strip()
+                if clean:
+                    cur.execute(clean)
+            self._tx_active = True
+        except Exception as exc:
+            self._check_disconnect_error(exc)
+            raise
+        finally:
+            close_fn = getattr(cur, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
 
     def commit(self) -> None:
-        self.raw_conn.commit()
+        try:
+            self.raw_conn.commit()
+            self._tx_active = False
+        except Exception as exc:
+            self._check_disconnect_error(exc)
+            raise
 
     def rollback(self) -> None:
-        self.raw_conn.rollback()
+        try:
+            self.raw_conn.rollback()
+            self._tx_active = False
+        except Exception as exc:
+            self._broken = True
+            raise
 
     def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        for cur in list(self._open_cursors):
+            cur.close()
+        self._open_cursors.clear()
+        if self._pool is not None:
+            self._pool.release(
+                self.raw_conn,
+                created_at=self._created_at,
+                discard=self._broken or self._pool_discard,
+                needs_rollback=self._tx_active,
+            )
+            return
         self.raw_conn.close()
 
 
@@ -216,7 +321,28 @@ def _parse_mysql_connection_params() -> Optional[dict[str, Any]]:
     return None
 
 
-def _connect_mysql(params: dict[str, Any]) -> DatabaseConnection:
+def _read_pool_int(name: str, default: int) -> int:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return default
+
+
+def _read_pool_float(name: str, default: float) -> float:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+        return val if val > 0 else default
+    except ValueError:
+        return default
+
+
+def _open_mysql_raw_conn(params: dict[str, Any]) -> Any:
     connect_kwargs: dict[str, Any] = {
         "host": params["host"],
         "port": params["port"],
@@ -231,7 +357,7 @@ def _connect_mysql(params: dict[str, Any]) -> DatabaseConnection:
         connect_kwargs["ssl"] = params["ssl"]
 
     try:
-        conn = pymysql.connect(**connect_kwargs)
+        return pymysql.connect(**connect_kwargs)
     except pymysql.err.OperationalError as exc:
         # Automatically create the target database if it does not exist yet (e.g., fresh local MySQL or TiDB Cloud).
         db_name = params["database"]
@@ -239,20 +365,217 @@ def _connect_mysql(params: dict[str, Any]) -> DatabaseConnection:
             bootstrap_kwargs = {k: v for k, v in connect_kwargs.items() if k != "database"}
             boot_conn = pymysql.connect(**bootstrap_kwargs)
             try:
-                cur = boot_conn.cursor()
-                cur.execute(
-                    f"CREATE DATABASE IF NOT EXISTS `{db_name}` "
-                    "CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
-                )
+                with boot_conn.cursor() as cur:
+                    cur.execute(
+                        f"CREATE DATABASE IF NOT EXISTS `{db_name}` "
+                        "CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
+                    )
                 boot_conn.commit()
             finally:
                 boot_conn.close()
-            conn = pymysql.connect(**connect_kwargs)
-        else:
-            raise
+            return pymysql.connect(**connect_kwargs)
+        raise
 
+
+def _close_raw_quietly(raw_conn: Any) -> None:
+    try:
+        raw_conn.close()
+    except Exception:
+        pass
+
+
+class _MySQLConnectionPool:
+    """Bounded, thread-safe LIFO pool for PyMySQL connections."""
+
+    def __init__(self, params: dict[str, Any]):
+        self._params = dict(params)
+        self.max_size = _read_pool_int("FRAMEVAULT_DB_POOL_SIZE", 5)
+        self.acquire_timeout = _read_pool_float("FRAMEVAULT_DB_POOL_TIMEOUT", 10.0)
+        self.idle_timeout = _read_pool_float("FRAMEVAULT_DB_POOL_IDLE_TIMEOUT", 60.0)
+        self.max_lifetime = _read_pool_float("FRAMEVAULT_DB_POOL_MAX_LIFETIME", 1800.0)
+        self.ping_interval = _read_pool_float("FRAMEVAULT_DB_POOL_PING_INTERVAL", 15.0)
+        self._cond = threading.Condition()
+        self._idle: deque[tuple[Any, float, float]] = deque()
+        self._in_use = 0
+        self._creating = 0
+        self._closed = False
+
+    def acquire(self, timeout: Optional[float] = None) -> tuple[Any, float]:
+        wait_timeout = self.acquire_timeout if timeout is None else timeout
+        deadline = time.monotonic() + wait_timeout
+
+        while True:
+            stale_to_close: list[Any] = []
+            candidate: Optional[tuple[Any, float, float]] = None
+            should_create = False
+
+            with self._cond:
+                if self._closed:
+                    raise RuntimeError("MySQL connection pool is closed")
+                now = time.monotonic()
+                while self._idle:
+                    raw_conn, created_at, last_used_at = self._idle.pop()
+                    if (
+                        not getattr(raw_conn, "open", True)
+                        or (now - created_at) >= self.max_lifetime
+                        or (now - last_used_at) >= self.idle_timeout
+                    ):
+                        stale_to_close.append(raw_conn)
+                        continue
+                    candidate = (raw_conn, created_at, last_used_at)
+                    self._in_use += 1
+                    break
+
+                if candidate is None:
+                    if self._in_use + self._creating < self.max_size:
+                        self._creating += 1
+                        should_create = True
+                    else:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            for raw in stale_to_close:
+                                _close_raw_quietly(raw)
+                            raise TimeoutError(
+                                f"Timed out waiting for a MySQL connection after {wait_timeout:.2f}s "
+                                f"(max_size={self.max_size})"
+                            )
+                        self._cond.wait(timeout=remaining)
+
+            for raw in stale_to_close:
+                _close_raw_quietly(raw)
+
+            if candidate is not None:
+                raw_conn, created_at, last_used_at = candidate
+                if (time.monotonic() - last_used_at) >= self.ping_interval:
+                    try:
+                        raw_conn.ping(reconnect=False)
+                    except Exception:
+                        _close_raw_quietly(raw_conn)
+                        with self._cond:
+                            self._in_use -= 1
+                            self._cond.notify()
+                        continue
+                return raw_conn, created_at
+
+            if should_create:
+                try:
+                    raw_conn = _open_mysql_raw_conn(self._params)
+                except Exception:
+                    with self._cond:
+                        self._creating -= 1
+                        self._cond.notify()
+                    raise
+                created_at = time.monotonic()
+                with self._cond:
+                    self._creating -= 1
+                    if self._closed:
+                        self._cond.notify()
+                        _close_raw_quietly(raw_conn)
+                        raise RuntimeError("MySQL connection pool was closed during connect")
+                    self._in_use += 1
+                return raw_conn, created_at
+
+    def release(
+        self,
+        raw_conn: Any,
+        *,
+        created_at: float,
+        discard: bool = False,
+        needs_rollback: bool = False,
+    ) -> None:
+        now = time.monotonic()
+        should_close = (
+            discard
+            or not getattr(raw_conn, "open", True)
+            or (now - created_at) >= self.max_lifetime
+        )
+        if not should_close and needs_rollback:
+            try:
+                raw_conn.rollback()
+            except Exception:
+                should_close = True
+
+        returned = False
+        with self._cond:
+            self._in_use = max(0, self._in_use - 1)
+            if not should_close and not self._closed and len(self._idle) + self._in_use < self.max_size:
+                self._idle.append((raw_conn, created_at, time.monotonic()))
+                returned = True
+            self._cond.notify()
+
+        if not returned:
+            _close_raw_quietly(raw_conn)
+
+    def close_all(self) -> None:
+        with self._cond:
+            self._closed = True
+            to_close = [entry[0] for entry in self._idle]
+            self._idle.clear()
+            self._cond.notify_all()
+        for raw in to_close:
+            _close_raw_quietly(raw)
+
+
+def _mysql_pool_key(params: dict[str, Any]) -> str:
+    ssl_obj = params.get("ssl")
+    ssl_sig = (
+        app_config.MYSQL_URL,
+        app_config.DATABASE_URL,
+        app_config.MYSQL_SSL_MODE,
+        params["host"],
+        params["port"],
+        params["user"],
+        params["password"],
+        params["database"],
+        ssl_obj is not None,
+    )
+    return hashlib.sha256(repr(ssl_sig).encode("utf-8")).hexdigest()
+
+
+def _get_mysql_pool(params: dict[str, Any]) -> _MySQLConnectionPool:
+    key = _mysql_pool_key(params)
+    with _POOLS_LOCK:
+        pool = _MYSQL_POOLS.get(key)
+        if pool is None or pool._closed:
+            pool = _MySQLConnectionPool(params)
+            _MYSQL_POOLS[key] = pool
+        return pool
+
+
+def close_all_pools() -> None:
+    """Close all idle pooled MySQL connections (safe to call on shutdown or in tests)."""
+    with _POOLS_LOCK:
+        pools = list(_MYSQL_POOLS.values())
+        _MYSQL_POOLS.clear()
+    for pool in pools:
+        pool.close_all()
+
+
+atexit.register(close_all_pools)
+
+
+def _connect_mysql(params: dict[str, Any]) -> DatabaseConnection:
+    conn = _open_mysql_raw_conn(params)
     target_key = f"mysql:{params['host']}:{params['port']}/{params['database']}"
     return DatabaseConnection(conn, "mysql", target_key)
+
+
+def _acquire_connection() -> DatabaseConnection:
+    mysql_params = _parse_mysql_connection_params()
+    if mysql_params is not None:
+        if _read_pool_int("FRAMEVAULT_DB_POOL_SIZE", 5) == 0:
+            return _connect_mysql(mysql_params)
+        pool = _get_mysql_pool(mysql_params)
+        raw_conn, created_at = pool.acquire()
+        target_key = f"mysql:{mysql_params['host']}:{mysql_params['port']}/{mysql_params['database']}"
+        return DatabaseConnection(
+            raw_conn,
+            "mysql",
+            target_key,
+            pool=pool,
+            created_at=created_at,
+        )
+    return create_connection()
 
 
 def get_db_path() -> Path:
@@ -274,8 +597,9 @@ def create_connection(db_path: Path | None = None) -> DatabaseConnection:
 
     target = Path(db_path or DB_PATH)
     target.parent.mkdir(parents=True, exist_ok=True)
-    raw = sqlite3.connect(str(target), check_same_thread=False)
+    raw = sqlite3.connect(str(target), timeout=15.0, check_same_thread=False)
     raw.execute("PRAGMA foreign_keys = ON;")
+    raw.execute("PRAGMA busy_timeout = 15000;")
     return DatabaseConnection(raw, "sqlite", str(target.resolve()))
 
 
@@ -294,15 +618,30 @@ def ensure_initialized(conn: DatabaseConnection) -> None:
         if conn.dialect == "mysql":
             # Prevent concurrent serverless cold-start instances from racing on schema/seed.
             lock_name = _init_lock_name(conn.target_key)
-            lock_row = conn.execute(
-                "SELECT GET_LOCK(?, ?)", (lock_name, _INIT_LOCK_TIMEOUT)
-            ).fetchone()
+            conn._in_init_lock = True
+            lock_acquired = False
+            try:
+                lock_cur = conn.execute(
+                    "SELECT GET_LOCK(?, ?)", (lock_name, _INIT_LOCK_TIMEOUT)
+                )
+                try:
+                    lock_row = lock_cur.fetchone()
+                finally:
+                    lock_cur.close()
+            except Exception:
+                # Ownership is ambiguous if GET_LOCK raised; avoid returning connection to pool.
+                conn._pool_discard = True
+                conn._in_init_lock = False
+                raise
+
             lock_val = lock_row[0] if lock_row is not None else None
             if lock_val != 1:
+                conn._in_init_lock = False
                 raise RuntimeError(
                     f"Failed to acquire MySQL initialization lock '{lock_name}' "
                     f"(result={lock_val!r}, timeout={_INIT_LOCK_TIMEOUT}s)"
                 )
+            lock_acquired = True
             try:
                 init_schema(conn)
                 from app.db.seed import seed_database
@@ -312,22 +651,36 @@ def ensure_initialized(conn: DatabaseConnection) -> None:
                 try:
                     conn.rollback()
                 except Exception as rb_exc:
+                    conn._broken = True
                     logger.warning("Rollback after failed initialization raised: %s", rb_exc)
                 raise
             finally:
-                try:
-                    rel_row = conn.execute("SELECT RELEASE_LOCK(?)", (lock_name,)).fetchone()
-                    rel_val = rel_row[0] if rel_row is not None else None
-                    if rel_val != 1:
+                if lock_acquired:
+                    try:
+                        rel_cur = conn.execute("SELECT RELEASE_LOCK(?)", (lock_name,))
+                        try:
+                            rel_row = rel_cur.fetchone()
+                        finally:
+                            rel_cur.close()
+                        rel_val = rel_row[0] if rel_row is not None else None
+                        if rel_val != 1:
+                            conn._pool_discard = True
+                            logger.warning(
+                                "Unexpected RELEASE_LOCK result for '%s': %r", lock_name, rel_val
+                            )
+                    except Exception as rel_exc:
+                        conn._pool_discard = True
+                        conn._broken = True
                         logger.warning(
-                            "Unexpected RELEASE_LOCK result for '%s': %r", lock_name, rel_val
+                            "Failed to release MySQL initialization lock '%s': %s", lock_name, rel_exc
                         )
-                except Exception as rel_exc:
-                    logger.warning(
-                        "Failed to release MySQL initialization lock '%s': %s", lock_name, rel_exc
-                    )
+                conn._in_init_lock = False
         else:
             try:
+                try:
+                    conn.execute("PRAGMA journal_mode = WAL;").close()
+                except sqlite3.OperationalError:
+                    pass
                 init_schema(conn)
                 from app.db.seed import seed_database
                 seed_database(conn)
@@ -342,13 +695,18 @@ def ensure_initialized(conn: DatabaseConnection) -> None:
 
 @contextmanager
 def get_db():
-    conn = create_connection()
+    conn = _acquire_connection()
     try:
         ensure_initialized(conn)
         yield conn
-        conn.commit()
+        if not conn._broken:
+            conn.commit()
     except Exception:
-        conn.rollback()
+        try:
+            conn.rollback()
+        except Exception as rb_exc:
+            conn._broken = True
+            logger.warning("Rollback on request error raised: %s", rb_exc)
         raise
     finally:
         conn.close()
