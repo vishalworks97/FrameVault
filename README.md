@@ -1,35 +1,32 @@
 <div align="center">
 
-<img src="https://capsule-render.vercel.app/api?type=waving&color=gradient&customColorList=6,11,20&height=200&section=header&text=FrameVault&fontSize=70&fontColor=ffffff&animation=fadeIn&desc=Film%20Archive%2C%20Reviews%20%26%20Watchlists&descAlignY=68" alt="FrameVault banner" width="100%" />
+<img src="https://capsule-render.vercel.app/api?type=rect&color=0:1e1b4b,100:4338ca&height=160&text=FrameVault&fontSize=56&fontColor=ffffff&desc=Film%20archive%2C%20reviews%20and%20watchlists&descSize=18&descAlignY=72&fontAlignY=44" alt="FrameVault: film archive, reviews and watchlists" width="100%" />
 
-![Python](https://img.shields.io/badge/Python-3776AB?style=for-the-badge&logo=python&logoColor=white)
-![FastAPI](https://img.shields.io/badge/FastAPI-009688?style=for-the-badge&logo=fastapi&logoColor=white)
-![MySQL](https://img.shields.io/badge/MySQL-4479A1?style=for-the-badge&logo=mysql&logoColor=white)
-![SQLite](https://img.shields.io/badge/SQLite-003B57?style=for-the-badge&logo=sqlite&logoColor=white)
-![React](https://img.shields.io/badge/React_19-20232A?style=for-the-badge&logo=react&logoColor=61DAFB)
-![Vite](https://img.shields.io/badge/Vite-646CFF?style=for-the-badge&logo=vite&logoColor=white)
-![Tailwind](https://img.shields.io/badge/Tailwind_CSS-06B6D4?style=for-the-badge&logo=tailwindcss&logoColor=white)
-![Vercel](https://img.shields.io/badge/Vercel-000000?style=for-the-badge&logo=vercel&logoColor=white)
+![Python](https://img.shields.io/badge/Python-4338ca?style=flat-square&logo=python&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FastAPI-4338ca?style=flat-square&logo=fastapi&logoColor=white)
+![MySQL](https://img.shields.io/badge/MySQL-4338ca?style=flat-square&logo=mysql&logoColor=white)
+![SQLite](https://img.shields.io/badge/SQLite-4338ca?style=flat-square&logo=sqlite&logoColor=white)
+![React](https://img.shields.io/badge/React_19-4338ca?style=flat-square&logo=react&logoColor=white)
+![Vite](https://img.shields.io/badge/Vite-4338ca?style=flat-square&logo=vite&logoColor=white)
+![Tailwind](https://img.shields.io/badge/Tailwind_CSS-4338ca?style=flat-square&logo=tailwindcss&logoColor=white)
+![Vercel](https://img.shields.io/badge/Vercel-4338ca?style=flat-square&logo=vercel&logoColor=white)
 
 A full-stack **Film Archive, Reviews & Watchlist Platform** built with **Python FastAPI**, a normalized **MySQL** database (10-table 3NF schema via `PyMySQL`, with automatic local SQLite fallback) and a **React + Vite + Tailwind CSS** frontend deployed on **Vercel**.
 
-![Films](https://img.shields.io/badge/🎬_Films-97-e8628c?style=flat-square)
-![Actors](https://img.shields.io/badge/🎭_Actors-101-7b5fe0?style=flat-square)
-![Directors](https://img.shields.io/badge/📣_Directors-49-f4b13d?style=flat-square)
-![Tables](https://img.shields.io/badge/🗄️_Tables-10-3fbf93?style=flat-square)
+**97** films &nbsp;|&nbsp; **101** actors &nbsp;|&nbsp; **49** directors &nbsp;|&nbsp; **10** tables
 
-[✨ Features](#-key-features) • [🧭 Architecture](#-architecture) • [🗄️ Database](#️-database) • [🚀 Run it](#-running-locally) • [👥 Team](#-team--module-division)
+[Features](#key-features) · [Architecture](#architecture) · [Database](#database) · [Run it](#running-locally) · [Team](#team--module-division)
 
 </div>
 
 ---
 
-## ✨ Key Features
+## Key Features
 
-> 👆 Click a feature to open it.
+Select a feature to see the details.
 
 <details>
-<summary>🔐 <b>User authentication & security</b></summary>
+<summary><b>User authentication & security</b></summary>
 
 - Salted `PBKDF2-HMAC-SHA256` password hashing
 - `HS256` JWT sessions
@@ -39,7 +36,7 @@ A full-stack **Film Archive, Reviews & Watchlist Platform** built with **Python 
 </details>
 
 <details>
-<summary>🔎 <b>Catalog & talent discovery</b></summary>
+<summary><b>Catalog & talent discovery</b></summary>
 
 - Filter 97 films by keyword, release year, genre or director
 - Sort by title, year or live community score
@@ -48,7 +45,7 @@ A full-stack **Film Archive, Reviews & Watchlist Platform** built with **Python 
 </details>
 
 <details>
-<summary>⭐ <b>Reviews & dynamic ratings</b></summary>
+<summary><b>Reviews & dynamic ratings</b></summary>
 
 - Continuous `1.0–10.0` ratings
 - One review per user per movie
@@ -57,7 +54,7 @@ A full-stack **Film Archive, Reviews & Watchlist Platform** built with **Python 
 </details>
 
 <details>
-<summary>📌 <b>Personal watchlist (My Vault)</b></summary>
+<summary><b>Personal watchlist (My Vault)</b></summary>
 
 - Idempotent save and remove
 - Queue isolated for each authenticated user
@@ -65,7 +62,7 @@ A full-stack **Film Archive, Reviews & Watchlist Platform** built with **Python 
 </details>
 
 <details>
-<summary>☁️ <b>Cloud MySQL ready</b></summary>
+<summary><b>Cloud MySQL ready</b></summary>
 
 - Connects to Cloud MySQL (e.g. TiDB Cloud Serverless)
 - Configure with `MYSQL_HOST`, `MYSQL_PORT`, `MYSQL_USER`, `MYSQL_PASSWORD`, `MYSQL_DATABASE`, or with `MYSQL_URL` / `DATABASE_URL`
@@ -73,24 +70,20 @@ A full-stack **Film Archive, Reviews & Watchlist Platform** built with **Python 
 
 </details>
 
-## 🧭 Architecture
+## Architecture
 
 ```mermaid
 flowchart LR
-    UI["⚛️ React UI"] --> R["🚦 Routers"] --> S["⚙️ Services"] --> Repo["📚 Repositories"]
-    Repo --> My[("🐬 MySQL")]
-    Repo -. fallback .-> Lite[("🪶 SQLite")]
+    UI["React UI"] --> R["Routers"] --> S["Services"] --> Repo["Repositories"]
+    Repo --> My[("MySQL")]
+    Repo -. fallback .-> Lite[("SQLite")]
 
-    classDef ui fill:#06b6d4,stroke:#0e7490,color:#fff
-    classDef api fill:#7b5fe0,stroke:#4c35a8,color:#fff
-    classDef db fill:#f4b13d,stroke:#b7791f,color:#222
-    class UI ui
-    class R,S,Repo api
-    class My,Lite db
+    classDef node fill:#eef2ff,stroke:#4338ca,color:#1e1b4b
+    class UI,R,S,Repo,My,Lite node
 ```
 
 <details>
-<summary>📂 <b>Project structure</b></summary>
+<summary><b>Project structure</b></summary>
 
 ```text
 FrameVault/
@@ -118,10 +111,10 @@ FrameVault/
 
 </details>
 
-## 🗄️ Database
+## Database
 
 <details>
-<summary>🔗 <b>Show the ER diagram (10 tables)</b></summary>
+<summary><b>Show the ER diagram (10 tables)</b></summary>
 
 ```mermaid
 erDiagram
@@ -139,7 +132,7 @@ erDiagram
 
 </details>
 
-## 🚀 Running Locally
+## Running Locally
 
 > [!NOTE]
 > These steps work once all modules are merged.
@@ -160,24 +153,22 @@ pytest -v
 
 **3. Open the app**
 
-| 🌐 App | 📘 Swagger API docs |
+| App | Swagger API docs |
 | :---: | :---: |
 | http://localhost:8000 | http://localhost:8000/docs |
 
-## 👥 Team & Module Division
+## Team & Module Division
 
 | Contributor | GitHub | Responsibility |
 | :--- | :--- | :--- |
-| 🟣 **Vishal Kumar** | [`@vishalworks97`](https://github.com/vishalworks97) | Core FastAPI setup, JWT & PBKDF2 security, schemas, Auth & Watchlist APIs, Vercel config & API tests |
-| 🟢 **Mohsin Abbas** | [`@mohsinkhuhro`](https://github.com/mohsinkhuhro) | MySQL/SQLite 3NF schema DDL, seed data script, DB integrity tests & media assets |
-| 🔵 **Azhan Ali** | [`@Azhan-Ali55`](https://github.com/Azhan-Ali55) | Movies, Actors, Directors, Genres & Reviews routers, services & SQL repositories |
-| 🟠 **Hassan Ali** | [`@hassaanalikhoso`](https://github.com/hassaanalikhoso) | Complete React 19 + Vite + Tailwind CSS UI & asset build pipeline |
-| 🔴 **khayyat786** | [`@khayyat786`](https://github.com/khayyat786) | Project documentation, Phase 1 proposal, ER design documentation & related reports |
+| **Vishal Kumar** | [`@vishalworks97`](https://github.com/vishalworks97) | Core FastAPI setup, JWT & PBKDF2 security, schemas, Auth & Watchlist APIs, Vercel config & API tests |
+| **Mohsin Abbas** | [`@mohsinkhuhro`](https://github.com/mohsinkhuhro) | MySQL/SQLite 3NF schema DDL, seed data script, DB integrity tests & media assets |
+| **Azhan Ali** | [`@Azhan-Ali55`](https://github.com/Azhan-Ali55) | Movies, Actors, Directors, Genres & Reviews routers, services & SQL repositories |
+| **Hassan Ali** | [`@hassaanalikhoso`](https://github.com/hassaanalikhoso) | Complete React 19 + Vite + Tailwind CSS UI & asset build pipeline |
+| **khayyat786** | [`@khayyat786`](https://github.com/khayyat786) | Project documentation, Phase 1 proposal, ER design documentation & related reports |
 
 <div align="center">
 
-[⬆️ Back to top](#-key-features)
-
-<img src="https://capsule-render.vercel.app/api?type=waving&color=gradient&customColorList=6,11,20&height=100&section=footer" alt="" width="100%" />
+[Back to top](#key-features)
 
 </div>
