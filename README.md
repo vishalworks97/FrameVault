@@ -10,6 +10,7 @@ A full-stack **Film Archive, Reviews & Watchlist Platform** built with **Python 
 | **Mohsin Abbas** | `@mohsinkhuhro` | MySQL/SQLite 3NF schema DDL, seed data script, DB integrity tests & media assets |
 | **Azhan Ali** | `@Azhan-Ali55` | Movies, Actors, Directors, Genres & Reviews routers, services & SQL repositories |
 | **Hassan Ali** | `@hassaanalikhoso` | Complete React 19 + Vite + Tailwind CSS UI & asset build pipeline |
+| **khayyat786** | [`@khayyat786`](https://github.com/khayyat786) | Project documentation, Phase 1 proposal, ER design documentation & related reports |
 
 ## Project Architecture
 
