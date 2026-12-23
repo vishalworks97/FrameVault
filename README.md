@@ -1,19 +1,19 @@
 <div align="center">
 
-<img src="https://capsule-render.vercel.app/api?type=rect&color=0:1e1b4b,100:4338ca&height=160&text=FrameVault&fontSize=56&fontColor=ffffff&desc=Film%20archive%2C%20reviews%20and%20watchlists&descSize=18&descAlignY=72&fontAlignY=44" alt="FrameVault: film archive, reviews and watchlists" width="100%" />
+<img src="https://capsule-render.vercel.app/api?type=rect&color=0:4338ca,50:a21caf,100:e11d48&height=160&text=FrameVault&fontSize=56&fontColor=ffffff&desc=Film%20archive%2C%20reviews%20and%20watchlists&descSize=18&descAlignY=72&fontAlignY=44" alt="FrameVault: film archive, reviews and watchlists" width="100%" />
 
-![Python](https://img.shields.io/badge/Python-4338ca?style=flat-square&logo=python&logoColor=white)
-![FastAPI](https://img.shields.io/badge/FastAPI-4338ca?style=flat-square&logo=fastapi&logoColor=white)
-![MySQL](https://img.shields.io/badge/MySQL-4338ca?style=flat-square&logo=mysql&logoColor=white)
-![SQLite](https://img.shields.io/badge/SQLite-4338ca?style=flat-square&logo=sqlite&logoColor=white)
-![React](https://img.shields.io/badge/React_19-4338ca?style=flat-square&logo=react&logoColor=white)
-![Vite](https://img.shields.io/badge/Vite-4338ca?style=flat-square&logo=vite&logoColor=white)
-![Tailwind](https://img.shields.io/badge/Tailwind_CSS-4338ca?style=flat-square&logo=tailwindcss&logoColor=white)
-![Vercel](https://img.shields.io/badge/Vercel-4338ca?style=flat-square&logo=vercel&logoColor=white)
+![Python](https://img.shields.io/badge/Python-3776AB?style=flat-square&logo=python&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FastAPI-009688?style=flat-square&logo=fastapi&logoColor=white)
+![MySQL](https://img.shields.io/badge/MySQL-F29111?style=flat-square&logo=mysql&logoColor=white)
+![SQLite](https://img.shields.io/badge/SQLite-0F80CC?style=flat-square&logo=sqlite&logoColor=white)
+![React](https://img.shields.io/badge/React_19-0891B2?style=flat-square&logo=react&logoColor=white)
+![Vite](https://img.shields.io/badge/Vite-646CFF?style=flat-square&logo=vite&logoColor=white)
+![Tailwind](https://img.shields.io/badge/Tailwind_CSS-06B6D4?style=flat-square&logo=tailwindcss&logoColor=white)
+![Vercel](https://img.shields.io/badge/Vercel-111111?style=flat-square&logo=vercel&logoColor=white)
 
 A full-stack **Film Archive, Reviews & Watchlist Platform** built with **Python FastAPI**, a normalized **MySQL** database (10-table 3NF schema via `PyMySQL`, with automatic local SQLite fallback) and a **React + Vite + Tailwind CSS** frontend deployed on **Vercel**.
 
-**97** films &nbsp;|&nbsp; **101** actors &nbsp;|&nbsp; **49** directors &nbsp;|&nbsp; **10** tables
+![Films](https://img.shields.io/badge/Films-97-e11d48?style=for-the-badge) ![Actors](https://img.shields.io/badge/Actors-101-7c3aed?style=for-the-badge) ![Directors](https://img.shields.io/badge/Directors-49-d97706?style=for-the-badge) ![Tables](https://img.shields.io/badge/Tables-10-059669?style=for-the-badge)
 
 [Features](#key-features) · [Architecture](#architecture) · [Database](#database) · [Run it](#running-locally) · [Team](#team--module-division)
 
@@ -22,6 +22,8 @@ A full-stack **Film Archive, Reviews & Watchlist Platform** built with **Python 
 ---
 
 ## Key Features
+
+<img src="https://capsule-render.vercel.app/api?type=rect&color=e11d48&height=4" width="100%" alt="" />
 
 Select a feature to see the details.
 
@@ -72,14 +74,20 @@ Select a feature to see the details.
 
 ## Architecture
 
+<img src="https://capsule-render.vercel.app/api?type=rect&color=7c3aed&height=4" width="100%" alt="" />
+
 ```mermaid
 flowchart LR
     UI["React UI"] --> R["Routers"] --> S["Services"] --> Repo["Repositories"]
     Repo --> My[("MySQL")]
     Repo -. fallback .-> Lite[("SQLite")]
 
-    classDef node fill:#eef2ff,stroke:#4338ca,color:#1e1b4b
-    class UI,R,S,Repo,My,Lite node
+    classDef ui fill:#0891b2,stroke:#155e75,color:#fff
+    classDef api fill:#7c3aed,stroke:#4c1d95,color:#fff
+    classDef db fill:#d97706,stroke:#92400e,color:#fff
+    class UI ui
+    class R,S,Repo api
+    class My,Lite db
 ```
 
 <details>
@@ -113,6 +121,8 @@ FrameVault/
 
 ## Database
 
+<img src="https://capsule-render.vercel.app/api?type=rect&color=059669&height=4" width="100%" alt="" />
+
 <details>
 <summary><b>Show the ER diagram (10 tables)</b></summary>
 
@@ -133,6 +143,8 @@ erDiagram
 </details>
 
 ## Running Locally
+
+<img src="https://capsule-render.vercel.app/api?type=rect&color=d97706&height=4" width="100%" alt="" />
 
 > [!NOTE]
 > These steps work once all modules are merged.
@@ -159,13 +171,15 @@ pytest -v
 
 ## Team & Module Division
 
+<img src="https://capsule-render.vercel.app/api?type=rect&color=0891b2&height=4" width="100%" alt="" />
+
 | Contributor | GitHub | Responsibility |
 | :--- | :--- | :--- |
-| **Vishal Kumar** | [`@vishalworks97`](https://github.com/vishalworks97) | Core FastAPI setup, JWT & PBKDF2 security, schemas, Auth & Watchlist APIs, Vercel config & API tests |
-| **Mohsin Abbas** | [`@mohsinkhuhro`](https://github.com/mohsinkhuhro) | MySQL/SQLite 3NF schema DDL, seed data script, DB integrity tests & media assets |
-| **Azhan Ali** | [`@Azhan-Ali55`](https://github.com/Azhan-Ali55) | Movies, Actors, Directors, Genres & Reviews routers, services & SQL repositories |
-| **Hassan Ali** | [`@hassaanalikhoso`](https://github.com/hassaanalikhoso) | Complete React 19 + Vite + Tailwind CSS UI & asset build pipeline |
-| **khayyat786** | [`@khayyat786`](https://github.com/khayyat786) | Project documentation, Phase 1 proposal, ER design documentation & related reports |
+| ![Vishal Kumar](https://img.shields.io/badge/Vishal_Kumar-7c3aed?style=flat-square) | [`@vishalworks97`](https://github.com/vishalworks97) | Core FastAPI setup, JWT & PBKDF2 security, schemas, Auth & Watchlist APIs, Vercel config & API tests |
+| ![Mohsin Abbas](https://img.shields.io/badge/Mohsin_Abbas-059669?style=flat-square) | [`@mohsinkhuhro`](https://github.com/mohsinkhuhro) | MySQL/SQLite 3NF schema DDL, seed data script, DB integrity tests & media assets |
+| ![Azhan Ali](https://img.shields.io/badge/Azhan_Ali-2563eb?style=flat-square) | [`@Azhan-Ali55`](https://github.com/Azhan-Ali55) | Movies, Actors, Directors, Genres & Reviews routers, services & SQL repositories |
+| ![Hassan Ali](https://img.shields.io/badge/Hassan_Ali-d97706?style=flat-square) | [`@hassaanalikhoso`](https://github.com/hassaanalikhoso) | Complete React 19 + Vite + Tailwind CSS UI & asset build pipeline |
+| ![khayyat786](https://img.shields.io/badge/khayyat786-e11d48?style=flat-square) | [`@khayyat786`](https://github.com/khayyat786) | Project documentation, Phase 1 proposal, ER design documentation & related reports |
 
 <div align="center">
 
