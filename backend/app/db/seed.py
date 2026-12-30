@@ -293,7 +293,7 @@ def seed_database(conn) -> None:
         "(SELECT COUNT(*) FROM users)"
     ).fetchone()
     movie_cnt, genre_cnt, director_cnt, actor_cnt, user_cnt = (int(counts[i]) for i in range(5))
-    if movie_cnt > 0:
+    if movie_cnt > 0 or (genre_cnt > 0 and director_cnt > 0 and actor_cnt > 0 and user_cnt > 0):
         return
 
     try:

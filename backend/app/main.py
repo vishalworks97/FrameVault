@@ -15,7 +15,7 @@ from app.core.config import (
 )
 from app.core.exceptions import DomainError
 from app.db.database import create_connection, ensure_initialized
-from app.routers import actors, auth, directors, genres, movies, reviews, watchlist
+from app.routers import admin, actors, auth, directors, genres, movies, reviews, watchlist
 
 logger = logging.getLogger("framevault")
 
@@ -75,6 +75,7 @@ def create_app() -> FastAPI:
 
     # Register API routers
     app.include_router(auth.router)
+    app.include_router(admin.router)
     app.include_router(movies.router)
     app.include_router(actors.router)
     app.include_router(directors.router)

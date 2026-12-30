@@ -42,6 +42,18 @@ export async function apiFetch(endpoint, options = {}) {
 }
 
 export const api = {
+  adminAccess: () =>
+  apiFetch("/admin/access"),
+  addMovie: (movie) =>
+    apiFetch("/admin/movies", {
+      method: "POST",
+      body: JSON.stringify(movie),
+    }),
+
+  deleteMovie: (id) =>
+    apiFetch(`/admin/movies/${id}`, {
+      method: "DELETE",
+    }),
   getMovies: ({ keyword = "", year = "", genreId = "", directorId = "", sort = "title" } = {}) => {
     const params = new URLSearchParams();
     if (keyword.trim()) params.set("keyword", keyword.trim());

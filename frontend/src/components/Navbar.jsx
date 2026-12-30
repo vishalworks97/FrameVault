@@ -1,7 +1,8 @@
 import { Bookmark, Film, LogOut, Menu, Moon, Sun, User, Users, X } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Link, NavLink, useNavigate } from "react-router-dom";
 import { useAuth } from "../context/AuthContext";
+import { api } from "../services/api";
 import { useTheme } from "../context/ThemeContext";
 
 export default function Navbar() {
@@ -9,6 +10,13 @@ export default function Navbar() {
   const { dark, toggleTheme } = useTheme();
   const [mobileOpen, setMobileOpen] = useState(false);
   const navigate = useNavigate();
+  const [adminToken, setAdminToken] = useState(null);
+  useEffect(() => {
+    let active = true;
+    if (user?.token) api.adminAccess().then(() => { if (active) setAdminToken(user.token); }).catch(() => { if (active) setAdminToken(null); });
+    return () => { active = false; };
+  }, [user?.token]);
+  const isAdmin = !!user?.token && adminToken === user.token;
 
   const navLinkClass = ({ isActive }) =>
     `inline-flex items-center gap-1.5 whitespace-nowrap rounded-full px-3.5 py-1.5 text-xs font-semibold tracking-wide transition-all ${
@@ -48,6 +56,7 @@ export default function Navbar() {
             <Film className="h-3.5 w-3.5" />
             Archive
           </NavLink>
+          {isAdmin && <NavLink to="/admin" className={navLinkClass}>Admin</NavLink>}
           <NavLink to="/actors" className={navLinkClass}>
             <Users className="h-3.5 w-3.5" />
             Talent
@@ -133,6 +142,7 @@ export default function Navbar() {
             <NavLink to="/" end onClick={() => setMobileOpen(false)} className={navLinkClass}>
               <Film className="h-3.5 w-3.5" /> Archive
             </NavLink>
+            {isAdmin && <NavLink to="/admin" onClick={() => setMobileOpen(false)} className={navLinkClass}>Admin</NavLink>}
             <NavLink to="/actors" onClick={() => setMobileOpen(false)} className={navLinkClass}>
               <Users className="h-3.5 w-3.5" /> Talent
             </NavLink>

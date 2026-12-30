@@ -779,13 +779,194 @@ def _is_db_initialized(conn: DatabaseConnection) -> bool:
         return False
 
 
+# Shared query bodies: MySQL stores them as procedures. SQLite runs the
+# same queries directly with a bound movie ID. Each query returns one row.
+REVIEW_INSIGHTS_SQL = """
+    SELECT COUNT(*) AS ReviewCount,
+           ROUND(AVG(Rating), 2) AS MeanRating,
+           COUNT(CASE WHEN Rating >= 8 THEN 1 END) AS HighCount,
+           COUNT(CASE WHEN Rating >= 5 AND Rating < 8 THEN 1 END) AS MidCount,
+           COUNT(CASE WHEN Rating < 5 THEN 1 END) AS LowCount,
+           ROUND(100.0 * COUNT(CASE WHEN Rating >= 8 THEN 1 END)
+                 / NULLIF(COUNT(*), 0), 1) AS HighPercent
+    FROM reviews
+    WHERE MovieID = p_movie_id
+"""
+
+WATCHLIST_INSIGHTS_SQL = """
+    WITH film_saves AS (
+        SELECT m.MovieID, COUNT(w.WatchlistID) AS SaveTotal
+        FROM movies m
+        LEFT JOIN watchlist w ON w.MovieID = m.MovieID
+        GROUP BY m.MovieID
+    ), ranked_films AS (
+        SELECT MovieID, SaveTotal,
+               RANK() OVER (ORDER BY SaveTotal DESC) AS SaveRank,
+               COUNT(*) OVER () AS FilmTotal,
+               COUNT(*) OVER (PARTITION BY SaveTotal) AS TieSize,
+               ROUND(AVG(SaveTotal) OVER (), 2) AS MeanSaves
+        FROM film_saves
+    )
+    SELECT SaveTotal AS WatchlistCount, SaveRank, FilmTotal, TieSize, MeanSaves
+    FROM ranked_films
+    WHERE MovieID = p_movie_id
+"""
+
+
+# MySQL catalog history and reports. Each statement is sent directly through
+# PyMySQL, so no client-side DELIMITER commands or separate SQL file are needed.
+_MYSQL_CATALOG_DDL = {
+    # Keep a snapshot without a foreign key so deletion preserves the history.
+    "movie_activity": """
+        CREATE TABLE IF NOT EXISTS movie_activity (
+            ActivityID BIGINT AUTO_INCREMENT PRIMARY KEY,
+            MovieID INT NOT NULL,
+            Title VARCHAR(255) NOT NULL,
+            ReleaseYear INT NOT NULL,
+            EventType ENUM('ADDED', 'REMOVED') NOT NULL,
+            OccurredAt TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+    """,
+    "fv_movie_added": """
+        CREATE TRIGGER fv_movie_added AFTER INSERT ON movies
+        FOR EACH ROW
+        INSERT INTO movie_activity (MovieID, Title, ReleaseYear, EventType)
+        VALUES (NEW.MovieID, NEW.Title, NEW.ReleaseYear, 'ADDED')
+    """,
+    "fv_movie_removed": """
+        CREATE TRIGGER fv_movie_removed AFTER DELETE ON movies
+        FOR EACH ROW
+        INSERT INTO movie_activity (MovieID, Title, ReleaseYear, EventType)
+        VALUES (OLD.MovieID, OLD.Title, OLD.ReleaseYear, 'REMOVED')
+    """,
+        "fv_review_count": """
+        CREATE PROCEDURE fv_review_count(IN p_movie_id INT)
+        READS SQL DATA
+        SQL SECURITY INVOKER
+        COMMENT 'FrameVault insights v2'
+        SELECT
+            COUNT(*) AS ReviewCount,
+            ROUND(AVG(Rating), 2) AS MeanRating,
+            COUNT(CASE
+                WHEN Rating >= 8 THEN 1
+            END) AS HighCount,
+            COUNT(CASE
+                WHEN Rating >= 5 AND Rating < 8 THEN 1
+            END) AS MidCount,
+            COUNT(CASE
+                WHEN Rating < 5 THEN 1
+            END) AS LowCount,
+            ROUND(
+                100.0 * COUNT(
+                    CASE WHEN Rating >= 8 THEN 1 END
+                ) / NULLIF(COUNT(*), 0),
+                1
+            ) AS HighPercent
+        FROM reviews
+        WHERE MovieID = p_movie_id
+    """,
+
+    "fv_watchlist_count": """
+        CREATE PROCEDURE fv_watchlist_count(IN p_movie_id INT)
+        READS SQL DATA
+        SQL SECURITY INVOKER
+        COMMENT 'FrameVault insights v2'
+        WITH film_saves AS (
+            SELECT
+                m.MovieID,
+                COUNT(w.WatchlistID) AS SaveTotal
+            FROM movies m
+            LEFT JOIN watchlist w
+                ON w.MovieID = m.MovieID
+            GROUP BY m.MovieID
+        ),
+        ranked_films AS (
+            SELECT
+                MovieID,
+                SaveTotal,
+                RANK() OVER (
+                    ORDER BY SaveTotal DESC
+                ) AS SaveRank,
+                COUNT(*) OVER () AS FilmTotal,
+                COUNT(*) OVER (
+                    PARTITION BY SaveTotal
+                ) AS TieSize,
+                ROUND(
+                    AVG(SaveTotal) OVER (), 2
+                ) AS MeanSaves
+            FROM film_saves
+        )
+
+        SELECT
+            SaveTotal AS WatchlistCount,
+            SaveRank,
+            FilmTotal,
+            TieSize,
+            MeanSaves
+        FROM ranked_films
+        WHERE MovieID = p_movie_id
+    """,
+}
+
+
+def _missing_mysql_catalog_objects(conn: DatabaseConnection) -> set[str]:
+    """Check all five objects in one round trip, including on existing databases."""
+    rows = conn.execute("""
+        SELECT 'movie_activity' WHERE NOT EXISTS (
+            SELECT 1 FROM information_schema.`TABLES`
+            WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'movie_activity'
+        )
+        UNION ALL
+        SELECT names.obj FROM (
+            SELECT 'fv_movie_added' AS obj UNION ALL SELECT 'fv_movie_removed'
+        ) AS names WHERE NOT EXISTS (
+            SELECT 1 FROM information_schema.TRIGGERS t
+            WHERE t.TRIGGER_SCHEMA = DATABASE() AND t.TRIGGER_NAME = names.obj
+        )
+        UNION ALL
+        SELECT names.obj FROM (
+            SELECT 'fv_review_count' AS obj UNION ALL SELECT 'fv_watchlist_count'
+        ) AS names WHERE NOT EXISTS (
+            SELECT 1 FROM information_schema.ROUTINES r
+            WHERE r.ROUTINE_SCHEMA = DATABASE() AND r.ROUTINE_TYPE = 'PROCEDURE'
+              AND r.ROUTINE_NAME = names.obj
+              AND r.ROUTINE_COMMENT = 'FrameVault insights v2'
+        )
+    """).fetchall()
+    return {str(row[0]) for row in rows}
+
+
+def _upgrade_count_procedure(conn: DatabaseConnection, name: str) -> None:
+    """Replace only the original count-only routines under the init lock."""
+    originals = {
+        "fv_review_count": "SELECT COUNT(*) AS ReviewCount FROM reviews WHERE MovieID = p_movie_id",
+        "fv_watchlist_count": "SELECT COUNT(*) AS WatchlistCount FROM watchlist WHERE MovieID = p_movie_id",
+    }
+    rows = conn.execute("""
+        SELECT ROUTINE_DEFINITION FROM information_schema.ROUTINES
+        WHERE ROUTINE_SCHEMA = DATABASE() AND ROUTINE_TYPE = 'PROCEDURE'
+          AND ROUTINE_NAME = ?
+    """, (name,)).fetchall()
+    if not rows:
+        return
+    body = " ".join((rows[0][0] or "").split()).rstrip(";")
+    if body.casefold() != originals[name].casefold():
+        raise RuntimeError(
+            f"Cannot safely upgrade {name}. Check the existing procedure definition "
+            "and the MySQL account's routine visibility."
+        )
+    conn.execute(f"DROP PROCEDURE `{name}`").close()
+
+
 def ensure_initialized(conn: DatabaseConnection) -> None:
     if conn.target_key in _INITIALIZED_DBS:
         return
     with _INIT_LOCK:
         if conn.target_key in _INITIALIZED_DBS:
             return
-        if _is_db_initialized(conn):
+        if _is_db_initialized(conn) and (
+            conn.dialect != "mysql" or not _missing_mysql_catalog_objects(conn)
+        ):
             _INITIALIZED_DBS.add(conn.target_key)
             return
         if conn.dialect == "mysql":
@@ -822,6 +1003,14 @@ def ensure_initialized(conn: DatabaseConnection) -> None:
                     from app.db.seed import seed_database
                     seed_database(conn)
                     conn.commit()
+                # Recheck under the existing MySQL lock. Install after seeding
+                # so the initial sample movies are not reported as user actions.
+                missing = _missing_mysql_catalog_objects(conn)
+                for name, statement in _MYSQL_CATALOG_DDL.items():
+                    if name in missing:
+                        if name in ("fv_review_count", "fv_watchlist_count"):
+                            _upgrade_count_procedure(conn, name)
+                        conn.execute(statement).close()
             except Exception:
                 try:
                     conn.rollback()

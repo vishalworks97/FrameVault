@@ -1,7 +1,8 @@
 from typing import List, Literal, Optional
 from fastapi import APIRouter, Path, Query
 
-from app.db.database import get_db
+from app.core.exceptions import NotFoundError
+from app.db.database import REVIEW_INSIGHTS_SQL, WATCHLIST_INSIGHTS_SQL, get_db
 from app.schemas.dto import MovieDetailsDTO, MovieSummaryDTO
 from app.services.movie_service import MovieService
 
@@ -48,6 +49,68 @@ def movies_by_actor(id: int = Query(..., gt=0)):
 def movies_by_director(id: int = Query(..., gt=0)):
     with get_db() as conn:
         return MovieService(conn).get_director_filmography(id)
+
+
+@router.get("/activity")
+def catalog_activity():
+    """Return public catalog changes, without user information."""
+    with get_db() as conn:
+        if conn.dialect != "mysql":
+            return {"available": False, "events": []}
+        rows = conn.execute("""
+            SELECT ActivityID, Title, ReleaseYear, EventType, OccurredAt
+            FROM movie_activity
+            ORDER BY ActivityID DESC LIMIT 10
+        """).fetchall()
+        return {
+            "available": True,
+            "events": [
+                {"id": r["ActivityID"], "title": r["Title"],
+                 "year": r["ReleaseYear"], "event": r["EventType"],
+                 "time": str(r["OccurredAt"])}
+                for r in rows
+            ],
+        }
+
+
+@router.get("/{movie_id}/counts")
+def movie_counts(movie_id: int = Path(..., gt=0)):
+    """Preserve both original counts and expose the new analysis."""
+    with get_db() as conn:
+        if conn.dialect == "mysql":
+            # fetchall closes each cursor and drains MySQL's extra CALL results.
+            saves = conn.execute("CALL fv_watchlist_count(?)", (movie_id,)).fetchall()
+            if not saves:
+                raise NotFoundError("Movie not found")
+            ratings = conn.execute("CALL fv_review_count(?)", (movie_id,)).fetchall()[0]
+        else:
+            saves = conn.execute(
+                WATCHLIST_INSIGHTS_SQL.replace("p_movie_id", "?"), (movie_id,)
+            ).fetchall()
+            if not saves:
+                raise NotFoundError("Movie not found")
+            ratings = conn.execute(
+                REVIEW_INSIGHTS_SQL.replace("p_movie_id", "?"), (movie_id,)
+            ).fetchall()[0]
+
+        saved = saves[0]
+        return {
+            "reviews": int(ratings["ReviewCount"]),
+            "watchlists": int(saved["WatchlistCount"]),
+            "ratings": {
+                "average": ratings["MeanRating"],
+                "high": int(ratings["HighCount"]),
+                "mid": int(ratings["MidCount"]),
+                "low": int(ratings["LowCount"]),
+                "highPercent": ratings["HighPercent"],
+            },
+            "ranking": {
+                "rank": int(saved["SaveRank"]),
+                "movies": int(saved["FilmTotal"]),
+                "tied": int(saved["TieSize"]),
+                "average": float(saved["MeanSaves"]),
+            },
+        }
 
 
 @router.get("/{movie_id}", response_model=MovieDetailsDTO)

@@ -2,6 +2,7 @@ import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
 import Navbar from "./components/Navbar";
 import { AuthProvider } from "./context/AuthContext";
 import { ThemeProvider } from "./context/ThemeContext";
+import AdminPage from "./pages/AdminPage";
 import AuthPage from "./pages/AuthPage";
 import BrowsePage from "./pages/BrowsePage";
 import DirectoryPage from "./pages/DirectoryPage";
@@ -21,6 +22,7 @@ export default function App() {
                 <Route path="/movies/:id" element={<MovieDetailsPage />} />
                 <Route path="/actors" element={<DirectoryPage />} />
                 <Route path="/watchlist" element={<WatchlistPage />} />
+                <Route path="/admin" element={<AdminPage />} />
                 <Route path="/login" element={<AuthPage mode="login" />} />
                 <Route path="/signup" element={<AuthPage mode="signup" />} />
                 <Route path="*" element={<Navigate to="/" replace />} />

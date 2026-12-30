@@ -1,9 +1,153 @@
-import { ArrowLeft, Bookmark, Check, Clock, Edit3, Film, Star, Trash2 } from "lucide-react";
+import { ArrowLeft, Bookmark, ChevronDown, History, MessageSquare, RefreshCw, Check, Clock, Edit3, Film, Star, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import FilmographyModal from "../components/FilmographyModal";
 import { useAuth } from "../context/AuthContext";
-import { api } from "../services/api";
+import { api, apiFetch } from "../services/api";
+
+function CatalogActivity() {
+  const [result, setResult] = useState(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const [version, setVersion] = useState(0);
+  useEffect(() => {
+    let active = true;
+    setLoading(true);
+    setError("");
+    apiFetch("/movies/activity")
+      .then(data => { if (active) setResult(data); })
+      .catch(() => { if (active) setError("Could not load catalog activity."); })
+      .finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
+  }, [version]);
+
+  return (
+    <div className="mt-3 border-t border-ink-950/10 pt-3 dark:border-white/10">
+      <div className="flex items-center justify-between gap-3 text-xs text-ink-500 dark:text-zinc-400">
+        <span>Latest changes across the archive</span>
+        <button type="button" disabled={loading} onClick={() => setVersion(v => v + 1)}
+          className="inline-flex items-center gap-1 font-semibold hover:text-vermilion-500">
+          <RefreshCw className={`h-3 w-3 ${loading ? "animate-spin" : ""}`} />
+          Refresh
+        </button>
+      </div>
+      <div role="status" className="mt-2 text-sm">
+        {error || (loading ? "Loading activity…" :
+          !result?.available ? "Catalog history is available when the server uses MySQL." :
+          !result.events.length ? "No movies have been added or removed since tracking began." : null)}
+      </div>
+      {!error && result?.available && (
+        <ol className="divide-y divide-ink-950/10 dark:divide-white/10">
+          {result.events.map(row => (
+            <li key={row.id} className="flex flex-wrap items-baseline gap-x-3 gap-y-1 py-2 text-sm">
+              <span className={row.event === "ADDED" ? "font-semibold text-emerald-700 dark:text-emerald-400" : "font-semibold text-red-700 dark:text-red-400"}>
+                {row.event === "ADDED" ? "Added" : "Removed"}
+              </span>
+              <span className="min-w-0 flex-1 break-words">{row.title} ({row.year})</span>
+              <span className="text-xs tabular-nums text-ink-500 dark:text-zinc-400">{row.time}</span>
+            </li>
+          ))}
+        </ol>
+      )}
+    </div>
+  );
+}
+
+function AudienceInsights({ data }) {
+  const { ratings, ranking, reviews, watchlists } = data;
+  const bands = [
+    ["8–10", ratings.high, "bg-vermilion-500"],
+    ["5 to <8", ratings.mid, "bg-amber-500"],
+    ["1 to <5", ratings.low, "bg-slate-400"],
+  ];
+  return (
+    <div className="grid gap-5 border-b border-ink-950/10 pb-4 mb-3 sm:grid-cols-2 dark:border-white/10">
+      <section>
+        <h3 className="flex items-center gap-2 text-sm font-bold">
+          <MessageSquare className="h-4 w-4 text-vermilion-500" />
+          {reviews} {reviews === 1 ? "review" : "reviews"}
+        </h3>
+        {reviews > 0 ? (
+          <>
+            <p className="my-2 text-xs text-ink-500 dark:text-zinc-300">
+              <strong className="text-base text-ink-950 dark:text-white">{ratings.highPercent}%</strong>
+              {" rated 8 or higher · Average "}{ratings.average.toFixed(2)}/10
+            </p>
+            {bands.map(([label, total, color]) => (
+              <div key={label} className="mt-1.5 flex items-center gap-2 text-xs tabular-nums">
+                <span className="w-12">{label}</span>
+                <div aria-hidden="true" className="h-2 flex-1 overflow-hidden rounded-full bg-ink-950/10 dark:bg-white/10">
+                  <div className={`h-full rounded-full ${color}`} style={{ width: `${100 * total / reviews}%` }} />
+                </div>
+                <span className="w-8 text-right font-semibold">{total}</span>
+              </div>
+            ))}
+          </>
+        ) : <p className="mt-2 text-sm text-ink-500 dark:text-zinc-300">No ratings yet.</p>}
+      </section>
+      <section className="sm:border-l sm:border-ink-950/10 sm:pl-5 dark:sm:border-white/10">
+        <h3 className="flex items-center gap-2 text-sm font-bold">
+          <Bookmark className="h-4 w-4 text-vermilion-500" />
+          {watchlists} {watchlists === 1 ? "watchlist" : "watchlists"}
+        </h3>
+        <p className="mt-2 text-sm tabular-nums">
+          {watchlists > 0 ? (
+            <>{ranking.tied > 1 ? "Tied at " : "Ranked "}
+              <strong className="text-xl">#{ranking.rank}</strong> of {ranking.movies} films</>
+          ) : "No one has saved this film yet."}
+        </p>
+        <p className="mt-1 text-xs text-ink-500 dark:text-zinc-300">
+          Catalog average · {ranking.average.toFixed(2)} saves per film
+        </p>
+        {watchlists > 0 && ranking.tied > 1 && (
+          <p className="mt-1 text-xs text-ink-500 dark:text-zinc-300">{ranking.tied} films share this rank.</p>
+        )}
+      </section>
+    </div>
+  );
+}
+
+function MovieCommunity({ movieId, reviewCount, inWatchlist }) {
+  const [counts, setCounts] = useState(null);
+  const [failed, setFailed] = useState(false);
+  const [version, setVersion] = useState(0);
+  const [open, setOpen] = useState(false);
+  useEffect(() => {
+    let active = true;
+    setFailed(false);
+    setCounts(null);
+    apiFetch(`/movies/${movieId}/counts`)
+      .then(data => {
+        if (!data.ratings || !data.ranking) throw new Error("Missing audience data");
+        if (active) setCounts(data);
+      })
+      .catch(() => { if (active) setFailed(true); });
+    return () => { active = false; };
+  }, [movieId, reviewCount, inWatchlist, version]);
+
+
+  return (
+    <section aria-label="Movie community and catalog activity"
+      className="rounded-2xl border border-ink-950/10 bg-white p-4 dark:border-white/10 dark:bg-ink-950">
+      <div aria-live="polite">
+        {counts ? <AudienceInsights data={counts} /> : !failed && (
+          <p className="mb-3 text-sm">Loading ratings and watchlist rank…</p>
+        )}
+      </div>
+      <div className="flex items-center justify-between gap-3">
+        <button type="button" aria-expanded={open} onClick={() => setOpen(v => !v)}
+          className="inline-flex items-center gap-1 text-xs font-bold hover:text-vermilion-500">
+          <History className="h-4 w-4" /> Recent catalog activity
+          <ChevronDown className={`h-4 w-4 transition-transform ${open ? "rotate-180" : ""}`} />
+        </button>
+      </div>
+      {failed && <p role="alert" className="mt-2 text-xs">Ratings and watchlist rank unavailable.{" "}
+        <button type="button" className="underline" onClick={() => setVersion(v => v + 1)}>Retry</button>
+      </p>}
+      {open && <CatalogActivity />}
+    </section>
+  );
+}
 
 export default function MovieDetailsPage() {
   const { id } = useParams();
@@ -196,9 +340,6 @@ export default function MovieDetailsPage() {
                   <p className="mt-1 flex items-center gap-1.5 text-lg font-bold text-ink-950 dark:text-white tabular-nums">
                     <Star className="h-4 w-4 fill-vermilion-500 text-vermilion-500" />
                     {averageRating > 0 ? averageRating.toFixed(1) : "NR"}
-                    <span className="text-xs font-normal text-ink-500 dark:text-zinc-400">
-                      ({reviewCount})
-                    </span>
                   </p>
                 </div>
                 <div>
@@ -227,6 +368,9 @@ export default function MovieDetailsPage() {
                   </p>
                 </div>
               </div>
+
+              <MovieCommunity key={movie.movieId} movieId={movie.movieId}
+                reviewCount={reviewCount} inWatchlist={inWatchlist} />
 
               <p className="text-base leading-relaxed text-ink-700 dark:text-zinc-300">
                 {movie.description}
